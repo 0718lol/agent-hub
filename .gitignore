@@ -51,6 +51,7 @@ backend/gen_test.py
 backend/data/adapters.json
 backend/data/llm_config.json
 backend/data/.session_secret
+backend/data/.revoked_sessions.json
 backend/data/agenthub.db
 backend/data/sandbox/
 backend/data/uploads/
