@@ -3,33 +3,91 @@
 import base64
 import hashlib
 import hmac
+import json
 import os
 import secrets
+import threading
 import time
 from pathlib import Path
 
 SESSION_COOKIE = "agenthub_session"
 SESSION_TTL_SECONDS = 8 * 60 * 60
 _SESSION_SECRET_PATH = Path(__file__).resolve().parents[2] / "data" / ".session_secret"
+_REVOKED_TOKENS_PATH = _SESSION_SECRET_PATH.parent / ".revoked_sessions.json"
 _MAX_REVOKED_TOKENS = 10_000
+_revoked_lock = threading.Lock()
+_revoked_loaded_path: Path | None = None
 _revoked_tokens: dict[str, float] = {}
 
 
-def _prune_revoked_tokens(now: float) -> None:
+def _token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _ensure_revoked_loaded() -> None:
+    global _revoked_loaded_path
+    if _revoked_loaded_path == _REVOKED_TOKENS_PATH:
+        return
+    _revoked_tokens.clear()
+    _revoked_loaded_path = _REVOKED_TOKENS_PATH
+    try:
+        raw = _REVOKED_TOKENS_PATH.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            for digest, exp in data.items():
+                if isinstance(digest, str) and isinstance(exp, (int, float)):
+                    _revoked_tokens[digest] = float(exp)
+    except (FileNotFoundError, OSError, ValueError):
+        pass
+
+
+def _save_revoked_tokens() -> None:
+    try:
+        _REVOKED_TOKENS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = _REVOKED_TOKENS_PATH.with_name(
+            f"{_REVOKED_TOKENS_PATH.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        )
+        descriptor = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(_revoked_tokens, handle)
+        os.replace(tmp_path, _REVOKED_TOKENS_PATH)
+    except OSError:
+        # In read-only or ephemeral test environments, keep in-memory revocation working.
+        pass
+
+
+def _prune_revoked_tokens(now: float) -> bool:
+    changed = False
     expired = [tok for tok, exp in _revoked_tokens.items() if exp <= now]
     for tok in expired:
         _revoked_tokens.pop(tok, None)
+        changed = True
     while len(_revoked_tokens) > _MAX_REVOKED_TOKENS:
         oldest_key = next(iter(_revoked_tokens))
         _revoked_tokens.pop(oldest_key, None)
+        changed = True
+    return changed
 
 
 def revoke_session_token(token: str | None, now: int | None = None) -> None:
     if not token or len(token) > 1024:
         return
     current_time = float(now if now is not None else time.time())
-    _prune_revoked_tokens(current_time)
-    _revoked_tokens[token] = current_time + SESSION_TTL_SECONDS + 120
+    digest = _token_digest(token)
+    with _revoked_lock:
+        _ensure_revoked_loaded()
+        _prune_revoked_tokens(current_time)
+        _revoked_tokens[digest] = current_time + SESSION_TTL_SECONDS + 120
+        _save_revoked_tokens()
+
+
+def _is_token_revoked(token: str, current_time: float) -> bool:
+    digest = _token_digest(token)
+    with _revoked_lock:
+        _ensure_revoked_loaded()
+        if _prune_revoked_tokens(current_time):
+            _save_revoked_tokens()
+        return digest in _revoked_tokens or token in _revoked_tokens
 
 
 def _persistent_local_secret() -> str:
@@ -92,8 +150,7 @@ def _parse_verified_session(
     if not token or not secret or len(token) > 1024:
         return None
     current_time = int(now if now is not None else time.time())
-    _prune_revoked_tokens(float(current_time))
-    if token in _revoked_tokens:
+    if _is_token_revoked(token, float(current_time)):
         return None
     parts = token.split(".")
     if len(parts) == 3:

@@ -1,11 +1,11 @@
 """Tests for local accounts, signed sessions, and production security policy."""
 
 import pytest
-from fastapi import HTTPException, Request
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from httpx import ASGITransport, AsyncClient
 
-from app.core.auth import SESSION_TTL_SECONDS, create_session_token, verify_session_token
+from app.core import auth as auth_core
+from app.core.auth import SESSION_TTL_SECONDS, create_session_token, revoke_session_token, verify_session_token
 from app.core.config import Settings
 
 
@@ -23,6 +23,28 @@ def test_signed_session_roundtrip_and_expiry():
     assert verify_session_token(token, "a" * 32, now=1_001)
     assert not verify_session_token(token, "wrong", now=1_001)
     assert not verify_session_token(token, "a" * 32, now=1_000 + SESSION_TTL_SECONDS + 1)
+
+
+def test_revoked_session_persists_across_restarts(tmp_path, monkeypatch):
+    store_path = tmp_path / ".revoked_sessions.json"
+    monkeypatch.setattr(auth_core, "_REVOKED_TOKENS_PATH", store_path)
+    monkeypatch.setattr(auth_core, "_revoked_loaded_path", None)
+    auth_core._revoked_tokens.clear()
+
+    secret = "s" * 32
+    token = create_session_token(secret, now=2_000, user_id="usr_restart")
+    assert verify_session_token(token, secret, now=2_010)
+
+    revoke_session_token(token, now=2_020)
+    assert not verify_session_token(token, secret, now=2_030)
+    assert store_path.exists()
+    # Raw token must never be stored on disk (digest only).
+    assert token not in store_path.read_text(encoding="utf-8")
+
+    # Simulate backend process restart by clearing in-memory cache.
+    auth_core._revoked_tokens.clear()
+    monkeypatch.setattr(auth_core, "_revoked_loaded_path", None)
+    assert not verify_session_token(token, secret, now=2_040)
 
 
 def test_production_requires_api_and_encryption_secrets(monkeypatch):
