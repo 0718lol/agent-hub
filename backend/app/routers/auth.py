@@ -104,12 +104,16 @@ def _extract_client_ip(request: Request) -> str:
             pass
     xff = (request.headers.get("x-forwarded-for") or "").strip()
     if xff:
-        first_hop = xff.split(",")[0].strip()
-        try:
-            ipaddress.ip_address(first_hop)
-            return first_hop
-        except ValueError:
-            pass
+        # Walk right-to-left to pick the rightmost hop not belonging to a trusted proxy,
+        # preventing attackers from bypassing rate limits with spoofed leftmost XFF entries.
+        hops = [h.strip() for h in xff.split(",") if h.strip()]
+        for hop in reversed(hops):
+            try:
+                ipaddress.ip_address(hop)
+            except ValueError:
+                continue
+            if not _is_trusted_proxy_ip(hop):
+                return hop
     return peer
 
 

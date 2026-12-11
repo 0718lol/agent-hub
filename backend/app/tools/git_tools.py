@@ -7,12 +7,25 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 
 from app.core.workspace import resolve_workspace
 from app.tools.registry import AgentTool, ToolResult, register_tool
 
 logger = logging.getLogger("git_tools")
+
+# Strict branch-name allowlist preventing git option injection (`--force`, `--delete`)
+# and refspec deletion syntax (`:main`).
+_SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/\-]{0,127}$")
+
+
+def _is_safe_branch_name(branch: str) -> bool:
+    if not branch or not _SAFE_BRANCH_RE.match(branch):
+        return False
+    if ".." in branch or branch.endswith(("/", ".")) or "@{" in branch:
+        return False
+    return True
 
 # Fallback directory used only when direct unit tests call execute() without conversation_id
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
@@ -109,9 +122,9 @@ class GitCommitTool(AgentTool):
 
         if files:
             for f in files:
-                if ".." in f or f.startswith("/"):
+                if not f or ".." in f or f.startswith(("/", "\\", "-")):
                     return {"success": False, "error": f"Invalid file path: {f}"}
-            stage_args = ["add"] + files
+            stage_args = ["add", "--"] + files
         else:
             stage_args = ["add", "."]
 
@@ -178,9 +191,11 @@ class GitPushTool(AgentTool):
 
         args = ["push"]
         if branch:
-            args.extend(["origin", branch])
+            if not _is_safe_branch_name(branch):
+                return {"success": False, "error": f"Invalid branch name: {branch}"}
+            args.extend(["--", "origin", branch])
         else:
-            args.extend(["origin", "HEAD"])
+            args.extend(["--", "origin", "HEAD"])
 
         code, _stdout, stderr = _run_git(args, cwd=cwd, timeout=60)
         if code != 0:
@@ -252,11 +267,17 @@ class CreatePRTool(AgentTool):
         if conversation_id and cwd is None:
             return {"success": False, "error": "Invalid conversation workspace"}
 
+        if not _is_safe_branch_name(base):
+            return {"success": False, "error": f"Invalid base branch name: {base}"}
+
         if not branch:
             code, branch_out, _ = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd)
             if code != 0:
                 return {"success": False, "error": "Could not determine current branch"}
             branch = branch_out
+
+        if branch and not _is_safe_branch_name(branch):
+            return {"success": False, "error": f"Invalid branch name: {branch}"}
 
         push_result = await GitPushTool().execute(branch=branch, conversation_id=conversation_id)
         if not push_result.get("success"):

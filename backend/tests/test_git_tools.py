@@ -94,6 +94,12 @@ class TestGitCommitTool:
         assert result["success"] is False
         assert "Invalid" in result["error"]
 
+    @pytest.mark.asyncio
+    async def test_commit_rejects_flag_injection(self, commit_tool):
+        result = await commit_tool.execute(message="test", files=["--force"])
+        assert result["success"] is False
+        assert "Invalid" in result["error"]
+
 
 class TestGitPushTool:
     """Test GitPushTool."""
@@ -120,6 +126,13 @@ class TestGitPushTool:
         result = await push_tool.execute(branch="feature/test")
         assert result["success"] is True
         assert result["branch"] == "feature/test"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_branch", ["--force", "--delete", ":main", "feat/..bad"])
+    async def test_push_rejects_unsafe_branch_and_refspec(self, push_tool, bad_branch):
+        result = await push_tool.execute(branch=bad_branch)
+        assert result["success"] is False
+        assert "Invalid branch" in result["error"]
 
 
 class TestCreatePRTool:

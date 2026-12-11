@@ -177,3 +177,18 @@ def test_environment_admin_bootstrap_requires_both_values(monkeypatch):
     monkeypatch.delenv("AGENTHUB_BOOTSTRAP_ADMIN_PASSWORD", raising=False)
     with pytest.raises(RuntimeError, match="must be set together"):
         bootstrap_admin_from_env()
+
+
+def test_extract_client_ip_ignores_spoofed_leftmost_xff():
+    from app.routers.auth import _extract_client_ip
+
+    req = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/auth/login",
+            "headers": [(b"x-forwarded-for", b"1.2.3.4, 198.51.100.77, 10.0.0.5")],
+            "client": ("127.0.0.1", 4321),
+        }
+    )
+    assert _extract_client_ip(req) == "198.51.100.77"
